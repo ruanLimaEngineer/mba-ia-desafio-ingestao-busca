@@ -1,5 +1,6 @@
 import os
 import sys
+import time
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -13,6 +14,9 @@ load_dotenv()
 ROOT = Path(__file__).resolve().parent.parent
 CHUNK_SIZE = 1000
 CHUNK_OVERLAP = 150
+BATCH_SIZE = 25          # lotes pequenos para respeitar o limite do plano gratuito
+MAX_RETRIES = 8
+RETRY_WAIT_SECONDS = 50  # o limite é por minuto
 
 
 def _require_env(*names):
@@ -44,14 +48,30 @@ def ingest_pdf():
     embeddings = GoogleGenerativeAIEmbeddings(model=os.getenv("GOOGLE_EMBEDDING_MODEL"))
 
     # pre_delete_collection torna a ingestão idempotente (rodar de novo não duplica)
-    PGVector.from_documents(
-        documents=chunks,
-        embedding=embeddings,
+    store = PGVector(
+        embeddings=embeddings,
         collection_name=os.getenv("PG_VECTOR_COLLECTION_NAME"),
         connection=os.getenv("DATABASE_URL"),
         use_jsonb=True,
         pre_delete_collection=True,
     )
+
+    for start in range(0, len(chunks), BATCH_SIZE):
+        batch = chunks[start:start + BATCH_SIZE]
+        for attempt in range(1, MAX_RETRIES + 1):
+            try:
+                store.add_documents(batch)
+                break
+            except Exception as exc:
+                if "429" not in str(exc) and "RESOURCE_EXHAUSTED" not in str(exc):
+                    raise
+                if attempt == MAX_RETRIES:
+                    raise
+                print(f"  limite de requisições atingido; aguardando {RETRY_WAIT_SECONDS}s "
+                      f"(tentativa {attempt}/{MAX_RETRIES})")
+                time.sleep(RETRY_WAIT_SECONDS)
+        print(f"  {min(start + BATCH_SIZE, len(chunks))}/{len(chunks)} chunks salvos")
+
     print(f"Ingestão concluída: {len(chunks)} chunks salvos "
           f"na collection '{os.getenv('PG_VECTOR_COLLECTION_NAME')}'.")
 
